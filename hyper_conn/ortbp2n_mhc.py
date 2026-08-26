@@ -21,6 +21,7 @@ setup without also affecting H^pre.
 
 from __future__ import annotations
 
+import math
 from functools import partial
 
 import torch
@@ -34,8 +35,72 @@ from .base import BaseHyperConnections
 from .srtbp2n_mhc import (
     SRTBP2N_BETA,
     SRTBP2N_EPSILON,
+    inverse_scaled_recursive_transport_birkhoff_power2,
     scaled_recursive_transport_birkhoff_power2,
 )
+
+
+ORTBP_INIT_MODES = {"midpoint", "near_identity"}
+
+
+def build_near_identity_chart_params(
+    n: int,
+    identity_logit_gap: float = 8.0,
+    *,
+    delta_logit: float | None = -8.0,
+) -> tuple[torch.Tensor, float]:
+    """
+    Build chart coordinates whose final residual matrix matches mHC's near-identity init.
+
+    mHC starts from matrix logits with diagonal 0 and off-diagonal
+    `-identity_logit_gap`. The returned chart parameters target the same diagonal
+    and off-diagonal values, accounting for optional J/n minorization.
+    """
+    if identity_logit_gap <= 0:
+        raise ValueError(f"identity_logit_gap must be positive, got {identity_logit_gap}")
+
+    off_weight = math.exp(-identity_logit_gap)
+    target_off_diag = off_weight / (1.0 + (n - 1) * off_weight)
+    target_uniform_mix = n * target_off_diag
+
+    delta = (
+        torch.sigmoid(torch.tensor(delta_logit, dtype=torch.float64)).item()
+        if delta_logit is not None
+        else 0.0
+    )
+    chart_uniform_mix = (target_uniform_mix - delta) / (1.0 - delta)
+    if not 0.0 < chart_uniform_mix < 1.0:
+        raise ValueError(
+            "near-identity target is incompatible with the configured minorization: "
+            f"target uniform mix={target_uniform_mix:.6g}, delta={delta:.6g}"
+        )
+
+    eye = torch.eye(n, dtype=torch.float64)
+    uniform = torch.full((n, n), 1.0 / n, dtype=torch.float64)
+    target_chart = (1.0 - chart_uniform_mix) * eye + chart_uniform_mix * uniform
+    params = inverse_scaled_recursive_transport_birkhoff_power2(
+        target_chart,
+        beta=SRTBP2N_BETA,
+        epsilon=SRTBP2N_EPSILON,
+    )
+    return params.to(dtype=torch.float32), target_uniform_mix
+
+
+def _fill_chart_param_blocks(
+    tensor: torch.Tensor,
+    chart_params: torch.Tensor,
+    n: int,
+    num_fracs: int,
+) -> None:
+    """Copy one (n-1)^2 chart initialization into every fraction-pair block."""
+    for source_frac in range(num_fracs):
+        row_start = source_frac * n
+        for target_frac in range(num_fracs):
+            col_start = target_frac * n
+            tensor[
+                row_start : row_start + n - 1,
+                col_start : col_start + n - 1,
+            ] = chart_params
 
 
 def get_init_and_expand_reduce_stream_functions(
@@ -95,6 +160,8 @@ class ORTBP2N_MHC(BaseHyperConnections):
         num_fracs: int = 1,
         make_dse: bool = True,
         log_stats: bool = False,
+        init_mode: str = "midpoint",
+        init_identity_logit_gap: float = 8.0,
     ):
         assert num_residual_streams >= 2, "ORTBP2N-mHC requires at least 2 streams"
         assert num_residual_streams & (num_residual_streams - 1) == 0, (
@@ -103,6 +170,12 @@ class ORTBP2N_MHC(BaseHyperConnections):
         self.make_dse = make_dse
         self.log_stats = log_stats
         self._latest_stats = {}
+        self.init_mode = init_mode.lower()
+        self.init_identity_logit_gap = init_identity_logit_gap
+        if self.init_mode not in ORTBP_INIT_MODES:
+            raise ValueError(
+                f"init_mode must be one of {sorted(ORTBP_INIT_MODES)}, got {init_mode!r}"
+            )
 
         super().__init__(
             num_residual_streams,
@@ -129,8 +202,17 @@ class ORTBP2N_MHC(BaseHyperConnections):
         init_alpha_pre[self.init_residual_index, :] = 1.0
         self.static_alpha_pre = nn.Parameter(init_alpha_pre)
 
-        # Residual chart logits start at 0, giving midpoint local transport choices.
-        self.static_alpha_res = nn.Parameter(torch.zeros((n * f, n * f)))
+        # By default chart logits start at 0, giving midpoint local transport choices.
+        init_alpha_res = torch.zeros((n * f, n * f))
+        self.init_uniform_mix = 1.0
+        if self.init_mode == "near_identity":
+            chart_params, self.init_uniform_mix = build_near_identity_chart_params(
+                n,
+                self.init_identity_logit_gap,
+                delta_logit=-8.0 if self.make_dse else None,
+            )
+            _fill_chart_param_blocks(init_alpha_res, chart_params, n, f)
+        self.static_alpha_res = nn.Parameter(init_alpha_res)
 
         # Split the dynamic projection so the residual chart can be placed in a
         # zero-weight-decay group independently of H^pre.

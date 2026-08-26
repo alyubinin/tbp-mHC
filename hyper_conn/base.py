@@ -175,10 +175,12 @@ class BaseHyperConnections(Module, ABC):
         
         # Deterministic initialization index
         # Uses layer_index for reproducibility, random if not provided
-        self.init_residual_index = default(
-            layer_index,
-            randrange(num_residual_streams)
-        ) % num_residual_streams
+        init_residual_index = (
+            layer_index
+            if exists(layer_index)
+            else randrange(num_residual_streams)
+        )
+        self.init_residual_index = init_residual_index % num_residual_streams
         
         # Regularization
         self.dropout = nn.Dropout(dropout)

@@ -249,6 +249,8 @@ class DORTBP2N_MHC(ORTBP2N_MHC):
         depth_gain_base: float = 1.0,
         depth_gains: Optional[Sequence[float]] = None,
         normalize_depth_gain: bool = True,
+        init_mode: str = "midpoint",
+        init_identity_logit_gap: float = 8.0,
     ):
         # Consumed by _init_hyper_params, which the base constructor calls.
         self.depth_gain_base = depth_gain_base
@@ -269,6 +271,8 @@ class DORTBP2N_MHC(ORTBP2N_MHC):
             num_fracs=num_fracs,
             make_dse=make_dse,
             log_stats=log_stats,
+            init_mode=init_mode,
+            init_identity_logit_gap=init_identity_logit_gap,
         )
 
     def _init_hyper_params(self):
@@ -289,6 +293,21 @@ class DORTBP2N_MHC(ORTBP2N_MHC):
         self.register_buffer("chart_gain", gain, persistent=False)
         self.register_buffer("chart_depth_ids", depth_ids, persistent=False)
         self.chart_depth_values = sorted(set(depth_ids.flatten().tolist()))
+
+        # ORTBP initialized coordinates for an ungained chart. Compensate each
+        # fraction-pair block so every depth-gain setting starts from the same
+        # requested near-identity residual matrix.
+        if self.init_mode == "near_identity":
+            f = self.num_fracs
+            with torch.no_grad():
+                for source_frac in range(f):
+                    row_start = source_frac * n
+                    for target_frac in range(f):
+                        col_start = target_frac * n
+                        self.static_alpha_res[
+                            row_start : row_start + n - 1,
+                            col_start : col_start + n - 1,
+                        ].div_(gain)
 
     def _record_stats(self, ortbp2n_flat: torch.Tensor, ds_flat: torch.Tensor):
         """

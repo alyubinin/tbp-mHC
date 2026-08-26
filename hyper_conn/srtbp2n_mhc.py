@@ -65,6 +65,79 @@ def _choose_in_interval(
     return lower + interval_width * torch.sigmoid(scaled_arg)
 
 
+def _invert_choose_in_interval(
+    value: torch.Tensor,
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    *,
+    eps: float = 1e-7,
+    beta: float = SRTBP2N_BETA,
+    epsilon: float = SRTBP2N_EPSILON,
+) -> torch.Tensor:
+    """Invert `_choose_in_interval` for values strictly inside [lower, upper]."""
+    interval_width = (upper - lower).clamp_min(0.0)
+    if torch.any(value < lower - eps) or torch.any(value > upper + eps):
+        raise ValueError("Target transport value lies outside its feasible interval")
+
+    scale_width = interval_width.clamp_min(eps)
+    fraction = ((value - lower) / scale_width).clamp(min=eps, max=1.0 - eps)
+    scaled_arg = torch.logit(fraction)
+    return scaled_arg * (scale_width + epsilon) / beta
+
+
+def _invert_binary_split_vector(
+    values: torch.Tensor,
+    total: torch.Tensor,
+    capacities: torch.Tensor,
+    *,
+    eps: float = 1e-7,
+    beta: float = SRTBP2N_BETA,
+    epsilon: float = SRTBP2N_EPSILON,
+) -> torch.Tensor:
+    """Recover balanced-split chart logits for a feasible target vector."""
+    batch, k = capacities.shape
+    if values.shape != capacities.shape:
+        raise ValueError(f"Expected values shape {tuple(capacities.shape)}, got {tuple(values.shape)}")
+    if not _is_power_of_two(k):
+        raise ValueError(f"Binary split requires power-of-2 length, got {k}")
+    if k == 1:
+        return values.new_empty((batch, 0))
+
+    half = k // 2
+    left_caps = capacities[:, :half]
+    right_caps = capacities[:, half:]
+    left_total = values[:, :half].sum(dim=-1)
+    right_total = total - left_total
+    lower = (total - right_caps.sum(dim=-1)).clamp_min(0.0)
+    upper = torch.minimum(total, left_caps.sum(dim=-1))
+
+    root = _invert_choose_in_interval(
+        left_total,
+        lower,
+        upper,
+        eps=eps,
+        beta=beta,
+        epsilon=epsilon,
+    )
+    left = _invert_binary_split_vector(
+        values[:, :half],
+        left_total,
+        left_caps,
+        eps=eps,
+        beta=beta,
+        epsilon=epsilon,
+    )
+    right = _invert_binary_split_vector(
+        values[:, half:],
+        right_total,
+        right_caps,
+        eps=eps,
+        beta=beta,
+        epsilon=epsilon,
+    )
+    return torch.cat([root.unsqueeze(-1), left, right], dim=-1)
+
+
 def _binary_split_vector(
     logits: torch.Tensor,
     total: torch.Tensor,
@@ -299,6 +372,156 @@ def _recursive_transport_tbp_power2(
     top = torch.cat([A, B], dim=-1)
     bottom = torch.cat([C, D], dim=-1)
     return torch.cat([top, bottom], dim=-2)
+
+
+def _invert_recursive_transport_tbp_power2(
+    target: torch.Tensor,
+    r: torch.Tensor,
+    c: torch.Tensor,
+    n: int,
+    *,
+    eps: float = 1e-7,
+    beta: float = SRTBP2N_BETA,
+    epsilon: float = SRTBP2N_EPSILON,
+) -> torch.Tensor:
+    """Recover recursive transport-chart logits for a feasible target matrix."""
+    if not _is_power_of_two(n):
+        raise ValueError(f"Power-of-2 SRTBP2N requires n=2^L, got {n}")
+    if n == 1:
+        return target.new_empty((target.shape[0], 0))
+
+    if n == 2:
+        r1, r2 = r[:, 0], r[:, 1]
+        c1, c2 = c[:, 0], c[:, 1]
+        lower = torch.maximum(torch.maximum(torch.zeros_like(r1), r1 - c2), c1 - r2)
+        upper = torch.minimum(r1, c1)
+        root = _invert_choose_in_interval(
+            target[:, 0, 0],
+            lower,
+            upper,
+            eps=eps,
+            beta=beta,
+            epsilon=epsilon,
+        )
+        return root.unsqueeze(-1)
+
+    half = n // 2
+    r_top, r_bottom = r[:, :half], r[:, half:]
+    c_left, c_right = c[:, :half], c[:, half:]
+    A = target[:, :half, :half]
+    B = target[:, :half, half:]
+    C = target[:, half:, :half]
+    D = target[:, half:, half:]
+
+    R1 = r_top.sum(dim=-1)
+    R2 = r_bottom.sum(dim=-1)
+    C1 = c_left.sum(dim=-1)
+    C2 = c_right.sum(dim=-1)
+    m11 = A.sum(dim=(-2, -1))
+    m12 = R1 - m11
+    m21 = C1 - m11
+
+    lower = torch.maximum(torch.maximum(torch.zeros_like(R1), R1 - C2), C1 - R2)
+    upper = torch.minimum(R1, C1)
+    root = _invert_choose_in_interval(
+        m11,
+        lower,
+        upper,
+        eps=eps,
+        beta=beta,
+        epsilon=epsilon,
+    )
+
+    a = A.sum(dim=-1)
+    b = r_top - a
+    gamma = C.sum(dim=-1)
+    d = r_bottom - gamma
+    u = A.sum(dim=-2)
+    v = c_left - u
+    s = B.sum(dim=-2)
+    t = c_right - s
+
+    split_a = _invert_binary_split_vector(
+        a, m11, r_top, eps=eps, beta=beta, epsilon=epsilon
+    )
+    split_gamma = _invert_binary_split_vector(
+        gamma, m21, r_bottom, eps=eps, beta=beta, epsilon=epsilon
+    )
+    split_u = _invert_binary_split_vector(
+        u, m11, c_left, eps=eps, beta=beta, epsilon=epsilon
+    )
+    split_s = _invert_binary_split_vector(
+        s, m12, c_right, eps=eps, beta=beta, epsilon=epsilon
+    )
+
+    theta_a = _invert_recursive_transport_tbp_power2(
+        A, a, u, half, eps=eps, beta=beta, epsilon=epsilon
+    )
+    theta_b = _invert_recursive_transport_tbp_power2(
+        B, b, s, half, eps=eps, beta=beta, epsilon=epsilon
+    )
+    theta_c = _invert_recursive_transport_tbp_power2(
+        C, gamma, v, half, eps=eps, beta=beta, epsilon=epsilon
+    )
+    theta_d = _invert_recursive_transport_tbp_power2(
+        D, d, t, half, eps=eps, beta=beta, epsilon=epsilon
+    )
+
+    return torch.cat(
+        [
+            root.unsqueeze(-1),
+            split_a,
+            split_gamma,
+            split_u,
+            split_s,
+            theta_a,
+            theta_b,
+            theta_c,
+            theta_d,
+        ],
+        dim=-1,
+    )
+
+
+def inverse_scaled_recursive_transport_birkhoff_power2(
+    target: torch.Tensor,
+    *,
+    eps: float = 1e-7,
+    beta: float = SRTBP2N_BETA,
+    epsilon: float = SRTBP2N_EPSILON,
+) -> torch.Tensor:
+    """
+    Invert the scaled power-of-2 transport chart for an interior DS matrix.
+
+    Minorization is intentionally excluded and must be accounted for by the
+    caller before inversion.
+    """
+    if target.ndim < 2 or target.shape[-2] != target.shape[-1]:
+        raise ValueError(f"target must end in a square matrix, got {tuple(target.shape)}")
+
+    n = target.shape[-1]
+    if not _is_power_of_two(n):
+        raise ValueError(f"Power-of-2 SRTBP2N requires n=2^L, got {n}")
+
+    batch_shape = target.shape[:-2]
+    batch = math.prod(batch_shape) if batch_shape else 1
+    flat_target = target.reshape(batch, n, n)
+    ones = torch.ones((batch, n), device=target.device, dtype=target.dtype)
+    if not torch.allclose(flat_target.sum(dim=-1), ones, atol=1e-5, rtol=1e-5):
+        raise ValueError("target rows must sum to one")
+    if not torch.allclose(flat_target.sum(dim=-2), ones, atol=1e-5, rtol=1e-5):
+        raise ValueError("target columns must sum to one")
+
+    theta = _invert_recursive_transport_tbp_power2(
+        flat_target,
+        ones,
+        ones,
+        n,
+        eps=eps,
+        beta=beta,
+        epsilon=epsilon,
+    )
+    return theta.reshape(*batch_shape, n - 1, n - 1)
 
 
 def scaled_recursive_transport_birkhoff_power2(

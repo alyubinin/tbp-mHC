@@ -186,6 +186,115 @@ def test_ortbp_log_stats_smoke():
     return True
 
 
+def _initial_hres(layer):
+    """Extract the first fraction pair's input-independent initial H^res."""
+    n = layer.num_residual_streams
+    x = torch.zeros(n, 1, layer.dim_per_frac)
+    _, normed = layer._prepare_inputs(x)
+    alpha, _ = layer._compute_alpha_beta(normed, x.device)
+    return alpha[0, 0, 0, :, 0, layer.num_input_views:]
+
+
+def test_ortbp_initialization_modes():
+    """Midpoint stays backward-compatible; near-identity matches mHC's matrix init."""
+    from hyper_conn.ortbp2n_mhc import ORTBP2N_MHC
+    from hyper_conn.dortbp2n_mhc import DORTBP2N_MHC
+
+    print("\nTesting ORTBP initialization modes...")
+    for n in (2, 4, 8):
+        midpoint = ORTBP2N_MHC(n, dim=8, layer_index=0, init_mode="midpoint")
+        midpoint_hres = _initial_hres(midpoint)
+        expected_midpoint = torch.full_like(midpoint_hres, 1.0 / n)
+        assert torch.equal(midpoint_hres, expected_midpoint), f"n={n}: midpoint init changed"
+
+        off_weight = math.exp(-8.0)
+        expected_off = off_weight / (1.0 + (n - 1) * off_weight)
+        expected = torch.full_like(midpoint_hres, expected_off)
+        expected.fill_diagonal_(1.0 - (n - 1) * expected_off)
+
+        near_identity = ORTBP2N_MHC(
+            n, dim=8, layer_index=0, init_mode="near_identity"
+        )
+        near_identity_hres = _initial_hres(near_identity)
+        assert torch.allclose(near_identity_hres, expected, atol=2e-6, rtol=1e-5), (
+            f"n={n}: ORTBP near-identity init does not match mHC target"
+        )
+
+        for depth_gain_base in (0.7, 1.0, 1.5):
+            dortbp = DORTBP2N_MHC(
+                n,
+                dim=8,
+                layer_index=0,
+                depth_gain_base=depth_gain_base,
+                init_mode="near_identity",
+            )
+            dortbp_hres = _initial_hres(dortbp)
+            assert torch.allclose(dortbp_hres, expected, atol=2e-6, rtol=1e-5), (
+                f"n={n} p={depth_gain_base}: depth gain changed near-identity init"
+            )
+
+        print(f"  n={n}: midpoint and depth-invariant near-identity init: OK")
+
+    try:
+        ORTBP2N_MHC(4, dim=8, init_mode="invalid")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid ORTBP init_mode should raise")
+
+    print("  ORTBP initialization modes: PASS")
+    return True
+
+
+def test_gpt_stream_routing_and_final_norm():
+    """GPT assigns deterministic HC indices and normalizes after stream reduction."""
+    _repo_root_on_path()
+    from model import GPT, GPTConfig
+
+    print("\nTesting GPT stream routing and final normalization...")
+    torch.manual_seed(0)
+    cfg = GPTConfig(
+        block_size=8,
+        vocab_size=64,
+        n_layer=2,
+        n_head=2,
+        n_embd=8,
+        hyper_conn_n=4,
+        hyper_conn_type="kromhc",
+        dropout=0.0,
+    )
+    model = GPT(cfg)
+    route = [
+        (block.hc_attn.init_residual_index, block.hc_mlp.init_residual_index)
+        for block in model.transformer.h
+    ]
+    assert route == [(0, 1), (2, 3)], f"unexpected deterministic HC route: {route}"
+
+    captured = {}
+
+    def capture_lm_head_input(_module, args):
+        captured["hidden"] = args[0].detach()
+
+    handle = model.lm_head.register_forward_pre_hook(capture_lm_head_input)
+    idx = torch.randint(0, cfg.vocab_size, (2, cfg.block_size))
+    model(idx, idx)
+    handle.remove()
+
+    hidden = captured["hidden"]
+    assert torch.allclose(
+        hidden.mean(dim=-1), torch.zeros_like(hidden[..., 0]), atol=1e-5
+    ), "final hidden state is not centered after stream reduction"
+    assert torch.allclose(
+        hidden.var(dim=-1, unbiased=False),
+        torch.ones_like(hidden[..., 0]),
+        atol=5e-3,
+        rtol=5e-3,
+    ), "final hidden state is not normalized after stream reduction"
+
+    print("  deterministic stream route and post-reduction LayerNorm: PASS")
+    return True
+
+
 def _perturb_chart_params(layer, seed=7):
     """
     Give a layer non-trivial transport-chart logits.
@@ -853,6 +962,8 @@ def run_all_tests():
         ("ORTBP Optimizer No Overrides", test_ortbp_optimizer_no_overrides_two_groups),
         ("Non-ORTBP Optimizer Groups", test_non_ortbp_optimizer_no_ortbp_groups),
         ("ORTBP Log Stats Smoke", test_ortbp_log_stats_smoke),
+        ("ORTBP Initialization Modes", test_ortbp_initialization_modes),
+        ("GPT Stream Routing and Final Norm", test_gpt_stream_routing_and_final_norm),
         ("DORTBP Depth Labels", test_dortbp_depth_labels),
         ("DORTBP Parity With ORTBP", test_dortbp_parity_with_ortbp),
         ("DORTBP Double Stochasticity", test_dortbp_double_stochasticity),

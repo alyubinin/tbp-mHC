@@ -111,13 +111,17 @@ class Block(nn.Module):
         )
 
         if self.init_hc is not None:
+            attn_layer_index = None if layer_index is None else 2 * layer_index
+            mlp_layer_index = None if layer_index is None else 2 * layer_index + 1
             self.hc_attn = self.init_hc(
                 dim = config.n_embd,
                 branch = self.branch_attn,
+                layer_index = attn_layer_index,
             )
             self.hc_mlp = self.init_hc(
                 dim = config.n_embd,
                 branch = self.branch_mlp,
+                layer_index = mlp_layer_index,
             )
 
     def forward(self, x):
@@ -156,6 +160,8 @@ class GPTConfig:
     ortbp_log_stats: bool = False  # For ortbp2n_mhc/dortbp2n_mhc: log residual-chart diagnostics
     ortbp_depth_gain_base: float = 1.0  # For dortbp2n_mhc: p in the depth gain g_d = p^d (1.0 = ORTBP2N)
     ortbp_depth_gains: list = None  # For dortbp2n_mhc: explicit per-depth gains, overriding p^d
+    ortbp_init_mode: str = "midpoint"  # "midpoint" (J/n) or "near_identity"
+    ortbp_init_identity_logit_gap: float = 8.0  # Match mHC diag=0/offdiag=-gap initialization
 
 class GPT(nn.Module):
 
@@ -180,6 +186,8 @@ class GPT(nn.Module):
             ortbp_log_stats=getattr(config, 'ortbp_log_stats', False),
             ortbp_depth_gain_base=getattr(config, 'ortbp_depth_gain_base', 1.0),
             ortbp_depth_gains=getattr(config, 'ortbp_depth_gains', None),
+            ortbp_init_mode=getattr(config, 'ortbp_init_mode', 'midpoint'),
+            ortbp_init_identity_logit_gap=getattr(config, 'ortbp_init_identity_logit_gap', 8.0),
         )
         self.expand_stream = expand_stream
         self.reduce_stream = reduce_stream
@@ -250,9 +258,9 @@ class GPT(nn.Module):
             x = self.expand_stream(x)
         for block in self.transformer.h:
             x = block(x)
-        x = self.transformer.ln_f(x)
         if self.reduce_stream is not None:
             x = self.reduce_stream(x)
+        x = self.transformer.ln_f(x)
 
         if targets is not None:
             # if we are given some desired targets also calculate the loss

@@ -1,6 +1,12 @@
 hyper_conn_type = "dortbp2n_mhc"
 hyper_conn_n = 8  # Number of residual streams; DORTBP2N requires a power of 2.
 
+# Residual-matrix initialization:
+# "midpoint" keeps the original J/n initialization.
+# "near_identity" matches mHC's diagonal 0 / off-diagonal -8 initialization.
+ortbp_init_mode = "midpoint"
+ortbp_init_identity_logit_gap = 8.0
+
 # Depth weighting of the transport chart: each local interval choice at recursion
 # depth d gets gain g_d = p^d, mean-normalized so the effective beta is unchanged.
 # p > 1 favours localized (deep) decisions; p = 1.0 reproduces ORTBP2N exactly.

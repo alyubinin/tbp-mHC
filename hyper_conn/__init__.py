@@ -472,7 +472,7 @@ from .tests import run_all_tests
 # Flag to prevent repeated logging of configuration
 flag = False
 
-def hyper_conn_init_func(hyper_conn_type: str, hyper_conn_n: int, atbp_permutations=None, alsb_permutations=None, astbp_permutations=None, amstbp_permutations=None, altbp_permutations=None, lmamstbp_lambda_init=None, lmamstbp_mu_init=None, lmaltbp_lambda_init=None, lmaltbp_mu_init=None, ortbp_log_stats=False, ortbp_depth_gain_base=1.0, ortbp_depth_gains=None):
+def hyper_conn_init_func(hyper_conn_type: str, hyper_conn_n: int, atbp_permutations=None, alsb_permutations=None, astbp_permutations=None, amstbp_permutations=None, altbp_permutations=None, lmamstbp_lambda_init=None, lmamstbp_mu_init=None, lmaltbp_lambda_init=None, lmaltbp_mu_init=None, ortbp_log_stats=False, ortbp_depth_gain_base=1.0, ortbp_depth_gains=None, ortbp_init_mode="midpoint", ortbp_init_identity_logit_gap=8.0):
     """
     Unified factory function for all hyper-connection variants.
     
@@ -580,6 +580,8 @@ def hyper_conn_init_func(hyper_conn_type: str, hyper_conn_n: int, atbp_permutati
         return ortbp2n_get_init_and_expand_reduce_stream_functions(
             hyper_conn_n,
             log_stats=ortbp_log_stats,
+            init_mode=ortbp_init_mode,
+            init_identity_logit_gap=ortbp_init_identity_logit_gap,
         )
 
     elif hyper_conn_type in {"dortbp2n_mhc", "dortbp2n_hc"}:
@@ -589,6 +591,8 @@ def hyper_conn_init_func(hyper_conn_type: str, hyper_conn_n: int, atbp_permutati
             log_stats=ortbp_log_stats,
             depth_gain_base=ortbp_depth_gain_base,
             depth_gains=ortbp_depth_gains,
+            init_mode=ortbp_init_mode,
+            init_identity_logit_gap=ortbp_init_identity_logit_gap,
         )
 
     elif hyper_conn_type in {"msrtbp2n_mhc", "msrtbp2n_hc", "msrtdp2n_mhc", "msrtdp2n_hc"}:

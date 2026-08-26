@@ -97,6 +97,10 @@ grad_clip = 1.0 # clip gradients at this value, or disable if == 0.0
 # ortbp_grad_clip: max norm for residual chart + residual_scale params.
 # ortbp_delta_grad_clip: max norm for delta_logit.
 # ortbp_log_stats: if True, ORTBP layers record diagnostics; train logs ortbp/* metrics (Phase 4).
+# ortbp_init_mode: "midpoint" keeps the current J/n initialization; "near_identity"
+#   initializes the same transport chart near I without adding a permanent identity gate.
+# ortbp_init_identity_logit_gap: near-identity strength, matching mHC's diagonal 0 /
+#   off-diagonal -gap matrix-logit initialization.
 # ortbp_depth_gain_base: dortbp2n_mhc only. p in the depth gain g_d = p^d applied to each
 #   transport-chart coordinate, mean-normalized so effective beta is unchanged. p > 1 favours
 #   localized (deep) decisions, p < 1 favours coarse (shallow) ones, p = 1.0 reproduces ORTBP2N.
@@ -114,6 +118,8 @@ ortbp_use_custom_grad_clip = False
 ortbp_grad_clip = 0.3
 ortbp_delta_grad_clip = 0.05
 ortbp_log_stats = False
+ortbp_init_mode = "midpoint"
+ortbp_init_identity_logit_gap = 8.0
 ortbp_depth_gain_base = 1.0
 # learning rate decay settings
 decay_lr = True # whether to decay the learning rate
@@ -176,7 +182,10 @@ if out_dir == 'out':
     out_dir = f"out-{out_prefix_dataset}-{out_prefix_model}-{out_prefix_method}"
 if master_process:
     os.makedirs(out_dir, exist_ok=True)
-torch.manual_seed(seed + seed_offset)
+full_seed = seed + seed_offset
+random.seed(full_seed)
+np.random.seed(full_seed)
+torch.manual_seed(full_seed)
 torch.backends.cuda.matmul.allow_tf32 = True # allow tf32 on matmul
 torch.backends.cudnn.allow_tf32 = True # allow tf32 on cudnn
 device_type = 'cuda' if 'cuda' in device else 'cpu' # for later use in torch.autocast
@@ -289,6 +298,10 @@ model_args = dict(
 )
 if is_ortbp_family:
     model_args["ortbp_log_stats"] = globals().get("ortbp_log_stats", False)
+    model_args["ortbp_init_mode"] = globals().get("ortbp_init_mode", "midpoint")
+    model_args["ortbp_init_identity_logit_gap"] = globals().get(
+        "ortbp_init_identity_logit_gap", 8.0
+    )
 if hyper_conn_type in {"dortbp2n_mhc", "dortbp2n_hc"}:
     model_args["ortbp_depth_gain_base"] = globals().get("ortbp_depth_gain_base", 1.0)
     model_args["ortbp_depth_gains"] = globals().get("ortbp_depth_gains", None)
@@ -363,6 +376,22 @@ elif init_from == 'resume':
                 f"value {checkpoint_model_args[k]}; using the checkpoint value"
             )
         model_args[k] = checkpoint_model_args[k]
+    # Initialization mode does not affect a restored state_dict, but preserving
+    # checkpoint metadata prevents a resumed run from being mislabeled.
+    ortbp_init_defaults = {
+        'ortbp_init_mode': 'midpoint',
+        'ortbp_init_identity_logit_gap': 8.0,
+    }
+    for k, old_checkpoint_default in ortbp_init_defaults.items():
+        if not is_ortbp_family:
+            continue
+        checkpoint_value = checkpoint_model_args.get(k, old_checkpoint_default)
+        if k in model_args and model_args[k] != checkpoint_value:
+            print(
+                f"Warning: {k}={model_args[k]} from config differs from checkpoint "
+                f"value {checkpoint_value}; using the checkpoint value"
+            )
+        model_args[k] = checkpoint_value
     # create the model
     gptconf = GPTConfig(**model_args)
     model = GPT(gptconf)
@@ -716,6 +745,7 @@ while True:
     train_time_start = time.time()
     # forward backward update, with optional gradient accumulation to simulate larger batch size
     # and using the GradScaler if data type is float16
+    accumulated_loss = 0.0
     for micro_step in range(gradient_accumulation_steps):
         if ddp:
             # in DDP training we only need to sync gradients at the last micro step.
@@ -725,6 +755,7 @@ while True:
             model.require_backward_grad_sync = (micro_step == gradient_accumulation_steps - 1)
         with ctx:
             logits, loss = model(X, Y, loss_mask=mask)
+            accumulated_loss = accumulated_loss + loss.detach()
             loss = loss / gradient_accumulation_steps # scale the loss to account for gradient accumulation
         # immediately async prefetch next batch while model is doing the forward pass on the GPU
         X, Y, mask = get_batch('train')
@@ -762,9 +793,10 @@ while True:
     train_time_end = time.time()
     d_train_time = train_time_end - train_time_start
     tokens_per_sec = tokens_per_iter / d_train_time
+    lossf = (accumulated_loss / gradient_accumulation_steps).item()
     
     tpss.append(tokens_per_sec)
-    train_losses.append(loss.detach().item())
+    train_losses.append(lossf)
     grad_norms.append(float(grad_norm))
     if len(train_losses) > 200:
         train_losses.pop(0)
@@ -777,14 +809,11 @@ while True:
     dt = t1 - t0
     t0 = t1
     if iter_num % log_interval == 0 and master_process:
-        # get loss as float. note: this is a CPU-GPU sync point
-        # scale up to undo the division above, approximating the true total loss (exact would have been a sum)
-        lossf = loss.item() * gradient_accumulation_steps
         if local_iter_num >= 5: # let the training loop settle a bit
             mfu = raw_model.estimate_mfu(batch_size * gradient_accumulation_steps, dt)
             running_mfu = mfu if running_mfu == -1.0 else 0.9*running_mfu + 0.1*mfu
         
-        tokens_seen = iter_num * tokens_per_iter
+        tokens_seen = (iter_num + 1) * tokens_per_iter
 
         desc = f"[iter {iter_num}]" + ", ".join([
             f"loss: {lossf:.4f}" , 
